@@ -33,5 +33,9 @@ desktop.ini
 *.swo
 
 # Project specific
-dist/
-tmp/
+ dist/
+ tmp/
+ backend/uploads/
+ backend/outputs/
+ *.lpk
+

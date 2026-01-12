@@ -7,6 +7,8 @@ import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Progress } from "@/components/ui/progress"
 import { Badge } from "@/components/ui/badge"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Slider } from "@/components/ui/slider"
 import { useToast } from "@/hooks/use-toast"
 import { uploadFile, startTranscription, getTasks, deleteTask, getDownloadUrl, type Task } from "@/lib/api"
 
@@ -29,10 +31,10 @@ export default function AudioTranscriptionPage() {
   // Config state mostly for display/sending to API. 
   // Note: maxUploadMB/chunkSec are backend configs but we keep them here for display or future use.
   const [config, setConfig] = useState<TranscriptionConfig>({
-    speed: 1.5,
+    speed: 1.0,
     language: "zh",
-    model: "whisper-large-v3",
-    maxUploadMB: 24.0,
+    model: "scribe_v2",
+    maxUploadMB: 1024.0,
     chunkSec: 600,
     overlapSec: 10,
   })
@@ -40,7 +42,7 @@ export default function AudioTranscriptionPage() {
 
   // Load API Key from localStorage
   useEffect(() => {
-    const savedKey = localStorage.getItem("groq_api_key")
+    const savedKey = localStorage.getItem("elevenlabs_api_key")
     if (savedKey) {
       setApiKey(savedKey)
     }
@@ -49,13 +51,13 @@ export default function AudioTranscriptionPage() {
   // Save API Key to localStorage with feedback
   useEffect(() => {
     if (apiKey) {
-      localStorage.setItem("groq_api_key", apiKey)
+      localStorage.setItem("elevenlabs_api_key", apiKey)
       // Visual feedback could be added here, but automatic saving is usually enough if stated.
       // We will add a manual "Save" action or just rely on this.
       // User wanted feedback, let's add a small toast on *change* after delay? No, too noisy.
       // Let's add an explicit "Save" or just a text saying "Auto-saved" in the UI.
     } else {
-      localStorage.removeItem("groq_api_key")
+      localStorage.removeItem("elevenlabs_api_key")
     }
   }, [apiKey])
 
@@ -131,23 +133,28 @@ export default function AudioTranscriptionPage() {
 
   const handleStartTranscription = async () => {
     const pendingTasks = tasks.filter(t => t.status === "pending")
-    for (const task of pendingTasks) {
-      try {
-        await startTranscription(task.id, {
-          speed: config.speed,
-          language: config.language,
-          model: config.model,
-          apiKey: apiKey || undefined,
-        })
-      } catch (e) {
-        console.error(e)
-        toast({
-          title: "无法开始任务",
-          description: `${task.filename}: ${e}`,
-          variant: "destructive"
-        })
+      for (const task of pendingTasks) {
+        try {
+          await startTranscription(task.id, {
+            speed: config.speed,
+            language: config.language,
+            model: config.model,
+            apiKey: apiKey || "",
+          })
+          
+          toast({
+            title: "任务已开始",
+            description: `正在处理 ${task.filename}`,
+          })
+        } catch (e: any) {
+          console.error("Transcription start error:", e)
+          toast({
+            title: "无法开始任务",
+            description: e.message || `${task.filename}: 未知错误`,
+            variant: "destructive"
+          })
+        }
       }
-    }
     refreshTasks()
   }
 
@@ -187,7 +194,7 @@ export default function AudioTranscriptionPage() {
               </div>
               <div>
                 <h1 className="text-2xl font-bold text-balance">AI 音频转录工具</h1>
-                <p className="text-sm text-muted-foreground">基于 Groq Whisper 的批量音频转文字服务</p>
+                <p className="text-sm text-muted-foreground">基于 ElevenLabs Scribe v2 的批量音频转文字服务</p>
               </div>
             </div>
             <Button
@@ -380,13 +387,13 @@ export default function AudioTranscriptionPage() {
                 </h3>
                 <div className="space-y-4">
                   <div>
-                    <label className="mb-2 block text-sm font-medium">Groq API Key (可选)</label>
+                    <label className="mb-2 block text-sm font-medium">ElevenLabs API Key (可选)</label>
                     <div className="flex gap-2">
                       <input
                         type="password"
                         value={apiKey}
                         onChange={(e) => setApiKey(e.target.value)}
-                        placeholder="gsk_..."
+                        placeholder="sk_..."
                         className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
                       />
                     </div>
@@ -403,13 +410,35 @@ export default function AudioTranscriptionPage() {
                   </div>
                   <div>
                     <label className="mb-2 block text-sm font-medium">语言</label>
-                    <div className="rounded-lg border border-border bg-background px-3 py-2 text-sm">简体中文 (zh)</div>
+                    <Select
+                      value={config.language}
+                      onValueChange={(value) => setConfig({ ...config, language: value })}
+                    >
+                      <SelectTrigger className="w-full">
+                        <SelectValue placeholder="选择语言" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="zh">简体中文 (Chinese)</SelectItem>
+                        <SelectItem value="en">英语 (English)</SelectItem>
+                        <SelectItem value="ja">日语 (Japanese)</SelectItem>
+                        <SelectItem value="ko">韩语 (Korean)</SelectItem>
+                        <SelectItem value="auto">自动检测 (Auto)</SelectItem>
+                      </SelectContent>
+                    </Select>
                   </div>
                   <div>
-                    <label className="mb-2 block text-sm font-medium">加速倍率</label>
-                    <div className="rounded-lg border border-border bg-background px-3 py-2 text-sm">
-                      {config.speed}x
+                    <div className="mb-2 flex items-center justify-between">
+                      <label className="text-sm font-medium">加速倍率</label>
+                      <span className="text-sm text-muted-foreground">{config.speed}x</span>
                     </div>
+                    <Slider
+                      value={[config.speed]}
+                      min={1.0}
+                      max={1.5}
+                      step={0.1}
+                      onValueChange={(vals) => setConfig({ ...config, speed: vals[0] })}
+                      className="py-2"
+                    />
                   </div>
                   <div className="pt-2">
                     <p className="text-xs text-muted-foreground">音频将以 {config.speed}x 速度处理，提高转录效率</p>

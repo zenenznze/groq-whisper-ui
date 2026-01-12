@@ -6,45 +6,45 @@ import shutil
 import subprocess
 import time
 import tempfile
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Optional, Callable
 
-from groq import (
-    APIConnectionError,
-    APITimeoutError,
-    APIStatusError,
-    DefaultHttpxClient,
-    Groq,
-)
+from elevenlabs.client import ElevenLabs
+from elevenlabs.core import ApiError
 
 # -----------------------------
 # Configuration Defaults
 # -----------------------------
-DEFAULT_MODEL = "whisper-large-v3"
-DEFAULT_LANGUAGE = "zh"
-DEFAULT_SPEED = 1.5
+DEFAULT_MODEL = "scribe_v2"
+DEFAULT_LANGUAGE = "en"
+DEFAULT_SPEED = 1.0  # Default speed should be 1.0 for high quality models usually
 TARGET_SR = 16000
 TARGET_CH = 1
 ENCODE_BITRATE = "48k"
-MAX_UPLOAD_MB = 24.0
+MAX_UPLOAD_MB = 1024.0
 CHUNK_SEC = 600
 OVERLAP_SEC = 10
 RETRY_MAX = 5
 RETRY_BACKOFF_BASE_SEC = 1.5
 RETRY_BACKOFF_MAX_SEC = 20.0
+REQUEST_TIMEOUT_SEC = 3600.0
+REQUEST_MAX_RETRIES = 2
 
 
 @dataclass
 class TranscriptionConfig:
     model: str = DEFAULT_MODEL
     language: str = DEFAULT_LANGUAGE
-    prompt: str = "Use Simplified Chinese. The audio might be fast."
+    prompt: str = ""
     speed: float = DEFAULT_SPEED
     chunk_sec: int = CHUNK_SEC
     overlap_sec: int = OVERLAP_SEC
     max_mb: float = MAX_UPLOAD_MB
     retries: int = RETRY_MAX
+    request_timeout_sec: float = REQUEST_TIMEOUT_SEC
+    request_max_retries: int = REQUEST_MAX_RETRIES
 
 
 @dataclass
@@ -54,14 +54,62 @@ class ChunkSpec:
     leading_overlap_sec: float
 
 
-class GroqTranscriber:
+class ElevenLabsTranscriber:
     def __init__(self, api_key: str):
         self.api_key = api_key
-        http_client = DefaultHttpxClient(headers={"Accept-Encoding": "identity"})
-        self.client = Groq(api_key=api_key, http_client=http_client)
+        self.client = ElevenLabs(api_key=api_key)
+
+        # Default to system binaries
+        self.ffmpeg_path = "ffmpeg"
+        self.ffprobe_path = "ffprobe"
+
+        # Check for system availability
+        has_sys_ffmpeg = self._is_command_available("ffmpeg")
+        has_sys_ffprobe = self._is_command_available("ffprobe")
+
+        # Try to use local bin if system is missing OR explicit override is safer
+        # But permission error [Errno 13] usually means the local bin is not executable
+        self.bin_dir = Path(__file__).parent / "bin"
+        
+        # If system ffmpeg is missing, look for local
+        if not has_sys_ffmpeg:
+            if (self.bin_dir / "ffmpeg.exe").exists():
+                self.ffmpeg_path = str(self.bin_dir / "ffmpeg.exe")
+            elif (self.bin_dir / "ffmpeg").exists():
+                local_ffmpeg = self.bin_dir / "ffmpeg"
+                self.ffmpeg_path = str(local_ffmpeg)
+                # Try to make it executable
+                try:
+                    os.chmod(local_ffmpeg, 0o755)
+                except Exception:
+                    pass
+
+        # If system ffprobe is missing, look for local
+        if not has_sys_ffprobe:
+            if (self.bin_dir / "ffprobe.exe").exists():
+                self.ffprobe_path = str(self.bin_dir / "ffprobe.exe")
+            elif (self.bin_dir / "ffprobe").exists():
+                local_ffprobe = self.bin_dir / "ffprobe"
+                self.ffprobe_path = str(local_ffprobe)
+                # Try to make it executable
+                try:
+                    os.chmod(local_ffprobe, 0o755)
+                except Exception:
+                    pass
+
+    def _is_command_available(self, cmd: str) -> bool:
+        return shutil.which(cmd) is not None
 
     def _run_cmd(self, cmd: List[str]) -> None:
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # Replace command name with full path if available
+        if cmd[0] == "ffmpeg":
+            cmd[0] = self.ffmpeg_path
+        elif cmd[0] == "ffprobe":
+            cmd[0] = self.ffprobe_path
+
+        result = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
         if result.returncode != 0:
             raise RuntimeError(
                 "Command failed:\n"
@@ -75,34 +123,58 @@ class GroqTranscriber:
     def _get_duration(self, path: Path) -> float:
         cmd = [
             "ffprobe",
-            "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "json",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "json",
             str(path),
         ]
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # Manual run_cmd here to use path replacement logic inside _run_cmd?
+        # No, _run_cmd is void, we need output. Let's replicate replacement logic or refactor.
+        # Refactoring to avoid duplication.
+
+        if cmd[0] == "ffprobe":
+            cmd[0] = self.ffprobe_path
+
+        result = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
         if result.returncode != 0:
             raise RuntimeError(f"ffprobe failed for {path}:\n{result.stderr}")
         data = json.loads(result.stdout)
         return float(data["format"]["duration"])
 
     def _preprocess_speedup(self, in_path: Path, out_dir: Path, speed: float) -> Path:
+        if abs(speed - 1.0) < 0.01:
+            return in_path
+
         out_path = out_dir / f"{in_path.stem}__x{speed:.2f}.mp3"
         cmd = [
-            "ffmpeg", "-y",
-            "-i", str(in_path),
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(in_path),
             "-vn",
-            "-filter:a", f"atempo={speed}",
-            "-ar", str(TARGET_SR),
-            "-ac", str(TARGET_CH),
-            "-c:a", "libmp3lame",
-            "-b:a", ENCODE_BITRATE,
+            "-filter:a",
+            f"atempo={speed}",
+            "-ar",
+            str(TARGET_SR),
+            "-ac",
+            str(TARGET_CH),
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            ENCODE_BITRATE,
             str(out_path),
         ]
         self._run_cmd(cmd)
         return out_path
 
-    def _split_into_chunks(self, audio_path: Path, out_dir: Path, chunk_sec: int, overlap_sec: int) -> List[ChunkSpec]:
+    def _split_into_chunks(
+        self, audio_path: Path, out_dir: Path, chunk_sec: int, overlap_sec: int
+    ) -> List[ChunkSpec]:
         dur = self._get_duration(audio_path)
         n = max(1, math.ceil(dur / chunk_sec))
         chunks: List[ChunkSpec] = []
@@ -116,62 +188,123 @@ class GroqTranscriber:
 
             out_path = out_dir / f"{audio_path.stem}__chunk{i:04d}.mp3"
             cmd = [
-                "ffmpeg", "-y",
-                "-ss", f"{start:.3f}",
-                "-i", str(audio_path),
-                "-t", f"{length:.3f}",
+                "ffmpeg",
+                "-y",
+                "-ss",
+                f"{start:.3f}",
+                "-i",
+                str(audio_path),
+                "-t",
+                f"{length:.3f}",
                 "-vn",
-                "-ar", str(TARGET_SR),
-                "-ac", str(TARGET_CH),
-                "-c:a", "libmp3lame",
-                "-b:a", ENCODE_BITRATE,
+                "-ar",
+                str(TARGET_SR),
+                "-ac",
+                str(TARGET_CH),
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                ENCODE_BITRATE,
                 str(out_path),
             ]
             self._run_cmd(cmd)
-            chunks.append(ChunkSpec(path=out_path, offset_sec=start, leading_overlap_sec=leading_overlap))
+            chunks.append(
+                ChunkSpec(
+                    path=out_path, offset_sec=start, leading_overlap_sec=leading_overlap
+                )
+            )
         return chunks
 
-    def _transcribe_chunk(self, audio_path: Path, config: TranscriptionConfig) -> Dict[str, Any]:
+    def _transcribe_chunk(
+        self, audio_path: Path, config: TranscriptionConfig
+    ) -> Dict[str, Any]:
         attempt = 0
         while True:
             attempt += 1
             try:
                 with open(audio_path, "rb") as handle:
-                    resp = self.client.audio.transcriptions.create(
-                        file=handle,
-                        model=config.model,
-                        response_format="verbose_json",
-                        timestamp_granularities=["segment"],
-                        language=config.language,
-                        prompt=config.prompt,
-                        temperature=0.0,
+                    # Determine language code (ElevenLabs uses 3-letter codes usually, but check mapping if needed)
+                    # Scribe v2 auto-detects if None, or takes 'eng', 'chi' etc.
+                    # Assuming config.language is compatible or we let it auto-detect if 'auto'
+                    lang_code = (
+                        config.language
+                        if config.language and config.language != "auto"
+                        else None
                     )
-                
-                # Normalize response
-                if hasattr(resp, "model_dump"):
-                    return resp.model_dump()
-                if isinstance(resp, dict):
-                    return resp
-                if hasattr(resp, "json"):
-                    return json.loads(resp.json())
-                return json.loads(json.dumps(resp, default=str))
+
+                    resp = self.client.speech_to_text.convert(
+                        file=handle,
+                        model_id=config.model,  # e.g. "scribe_v2"
+                        language_code=lang_code,
+                        tag_audio_events=True,
+                        diarize=True,
+                        request_options={
+                            "timeout_in_seconds": config.request_timeout_sec,
+                            "max_retries": config.request_max_retries,
+                        },
+                    )
+
+                # resp is likely SpeechToTextChunkResponseModel with .text and .words
+                # Map to previous structure: {'text': str, 'segments': [{'start': float, 'end': float, 'text': str}]}
+
+                # Check attributes dynamically to be safe
+                text = getattr(resp, "text", "")
+                words = getattr(resp, "words", [])
+
+                if not text and words:
+                    text = "".join([w.text for w in words])
+
+                segments = []
+                for w in words:
+                    # SpeechToTextWordResponseModel has start, end, text
+                    segments.append(
+                        {
+                            "start": getattr(w, "start", 0.0) or 0.0,
+                            "end": getattr(w, "end", 0.0) or 0.0,
+                            "text": getattr(w, "text", ""),
+                            "speaker": getattr(w, "speaker_id", None)
+                            or getattr(w, "speaker", None),
+                        }
+                    )
+
+                return {"text": text, "segments": segments}
 
             except Exception as exc:
                 is_retryable = False
-                if isinstance(exc, (APIConnectionError, APITimeoutError)):
-                    is_retryable = True
-                elif isinstance(exc, APIStatusError) and exc.status_code in {408, 429, 500, 502, 503, 504}:
-                    is_retryable = True
-                
+                # Simple retry logic for network errors
+                if isinstance(exc, ApiError):
+                    # Check status code if available
+                    if exc.status_code in {408, 429, 500, 502, 503, 504}:
+                        is_retryable = True
+                else:
+                    # Generic network errors
+                    is_retryable = True  # Be generous with retries for network glitches
+
                 if attempt >= config.retries or not is_retryable:
                     raise
-                
+
                 # Backoff
-                delay = min(RETRY_BACKOFF_MAX_SEC, RETRY_BACKOFF_BASE_SEC * (2 ** (attempt - 1)))
+                delay = min(
+                    RETRY_BACKOFF_MAX_SEC, RETRY_BACKOFF_BASE_SEC * (2 ** (attempt - 1))
+                )
                 jitter = delay * 0.1 * random.random()
                 time.sleep(delay + jitter)
 
-    def _assemble_segments(self, chunk_results: List[Tuple[ChunkSpec, Dict[str, Any]]]) -> Tuple[str, List[Dict[str, Any]]]:
+    def _transcribe_chunk_with_timeout(
+        self, audio_path: Path, config: TranscriptionConfig
+    ) -> Dict[str, Any]:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(self._transcribe_chunk, audio_path, config)
+            try:
+                return future.result(timeout=config.request_timeout_sec)
+            except FutureTimeoutError as exc:
+                raise TimeoutError(
+                    f"ElevenLabs request timed out after {config.request_timeout_sec}s"
+                ) from exc
+
+    def _assemble_segments(
+        self, chunk_results: List[Tuple[ChunkSpec, Dict[str, Any]]]
+    ) -> Tuple[str, List[Dict[str, Any]]]:
         merged_segments: List[Dict[str, Any]] = []
         texts: List[str] = []
 
@@ -187,26 +320,70 @@ class GroqTranscriber:
                 start = float(seg.get("start", 0.0))
                 end = float(seg.get("end", 0.0))
 
-                if spec.leading_overlap_sec > 0 and end <= spec.leading_overlap_sec + 1e-6:
+                # Handle overlap filtering
+                if (
+                    spec.leading_overlap_sec > 0
+                    and end <= spec.leading_overlap_sec + 1e-6
+                ):
                     continue
 
                 gstart = start + spec.offset_sec
                 gend = end + spec.offset_sec
-                text = (seg.get("text") or "").strip()
+                text = seg.get("text") or ""
+                speaker = seg.get("speaker")
+
                 if not text:
                     continue
 
-                merged_segments.append({"start": gstart, "end": gend, "text": text})
-                texts.append(text)
+                if merged_segments and merged_segments[-1].get("speaker") == speaker:
+                    prev_text = merged_segments[-1]["text"]
+                    add_space = (
+                        prev_text
+                        and text
+                        and prev_text[-1].isascii()
+                        and prev_text[-1].isalnum()
+                        and text[0].isascii()
+                        and text[0].isalnum()
+                    )
+                    merged_segments[-1]["text"] += (" " if add_space else "") + text
+                    merged_segments[-1]["end"] = max(merged_segments[-1]["end"], gend)
+                else:
+                    merged_segments.append(
+                        {
+                            "start": gstart,
+                            "end": gend,
+                            "text": text,
+                            "speaker": speaker,
+                        }
+                    )
 
         merged_segments.sort(key=lambda x: x["start"])
-        full_text = "\n".join(texts).strip()
+
+        full_text_parts: List[str] = []
+        last_speaker: Optional[str] = None
+        for seg in merged_segments:
+            seg_text = (seg.get("text") or "").strip()
+            if not seg_text:
+                continue
+            speaker = seg.get("speaker")
+            if speaker != last_speaker:
+                if full_text_parts:
+                    full_text_parts.append("\n\n")
+                if speaker:
+                    full_text_parts.append(f"{speaker}: ")
+                last_speaker = speaker
+            full_text_parts.append(seg_text)
+
+        full_text = "".join(full_text_parts)
+
         return full_text, merged_segments
 
-    def transcribe(self, 
-                   file_path: Path, 
-                   config: TranscriptionConfig, 
-                   progress_callback: Optional[Callable[[float, str], None]] = None) -> Dict[str, Any]:
+    def transcribe(
+        self,
+        file_path: Path,
+        config: TranscriptionConfig,
+        progress_callback: Optional[Callable[[float, str], None]] = None,
+    ) -> Dict[str, Any]:
         """
         Main entry point to transcribe a single file.
         Returns a dictionary with 'text', 'segments', and 'metadata'.
@@ -214,13 +391,15 @@ class GroqTranscriber:
         if progress_callback:
             progress_callback(0, "Initializing...")
 
-        with tempfile.TemporaryDirectory(prefix="groq_transcribe_") as tmp_dir_str:
+        with tempfile.TemporaryDirectory(
+            prefix="elevenlabs_transcribe_"
+        ) as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)
-            
-            # 1. Speedup
+
+            # 1. Speedup (Optional, defaults to 1.0 which skips)
             if progress_callback:
                 progress_callback(10, "Preprocessing audio...")
-            
+
             sped_path = self._preprocess_speedup(file_path, tmp_dir, config.speed)
             sped_mb = sped_path.stat().st_size / (1024 * 1024)
 
@@ -229,21 +408,52 @@ class GroqTranscriber:
             if sped_mb > config.max_mb:
                 if progress_callback:
                     progress_callback(20, "Chunking large file...")
-                chunks = self._split_into_chunks(sped_path, tmp_dir, config.chunk_sec, config.overlap_sec)
+                chunks = self._split_into_chunks(
+                    sped_path, tmp_dir, config.chunk_sec, config.overlap_sec
+                )
             else:
-                chunks = [ChunkSpec(path=sped_path, offset_sec=0.0, leading_overlap_sec=0.0)]
+                chunks = [
+                    ChunkSpec(path=sped_path, offset_sec=0.0, leading_overlap_sec=0.0)
+                ]
 
             # 3. Transcribe chunks
-            total_chunks = len(chunks)
             chunk_results: List[Tuple[ChunkSpec, Dict[str, Any]]] = []
-            
-            for i, chunk in enumerate(chunks):
+
+            if len(chunks) == 1:
                 if progress_callback:
-                    percent = 20 + (i / total_chunks) * 70  # 20% to 90%
-                    progress_callback(percent, f"Transcribing chunk {i+1}/{total_chunks}...")
-                
-                data = self._transcribe_chunk(chunk.path, config)
-                chunk_results.append((chunk, data))
+                    progress_callback(20, "Transcribing chunk 1/1...")
+                try:
+                    data = self._transcribe_chunk_with_timeout(chunks[0].path, config)
+                    chunk_results.append((chunks[0], data))
+                except TimeoutError:
+                    if progress_callback:
+                        progress_callback(
+                            20, "Timeout on full audio, falling back to chunking..."
+                        )
+                    chunks = self._split_into_chunks(
+                        sped_path, tmp_dir, config.chunk_sec, config.overlap_sec
+                    )
+                    total_chunks = len(chunks)
+                    for i, chunk in enumerate(chunks):
+                        if progress_callback:
+                            percent = 20 + (i / total_chunks) * 70  # 20% to 90%
+                            progress_callback(
+                                percent,
+                                f"Transcribing chunk {i + 1}/{total_chunks}...",
+                            )
+                        data = self._transcribe_chunk_with_timeout(chunk.path, config)
+                        chunk_results.append((chunk, data))
+            else:
+                total_chunks = len(chunks)
+                for i, chunk in enumerate(chunks):
+                    if progress_callback:
+                        percent = 20 + (i / total_chunks) * 70  # 20% to 90%
+                        progress_callback(
+                            percent, f"Transcribing chunk {i + 1}/{total_chunks}..."
+                        )
+
+                    data = self._transcribe_chunk_with_timeout(chunk.path, config)
+                    chunk_results.append((chunk, data))
 
             if progress_callback:
                 progress_callback(90, "Assembling results...")
@@ -264,8 +474,9 @@ class GroqTranscriber:
                     "speedup": f"{config.speed}x",
                     "chunking": f"{len(chunks)} chunk(s)",
                     "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                }
+                },
             }
+
 
 def sec_to_hhmmss(sec: float) -> str:
     sec = max(0.0, sec)

@@ -1,4 +1,4 @@
-const API_BASE = "http://localhost:8000"
+const API_BASE = "/api"
 
 export interface Task {
   id: string
@@ -45,8 +45,15 @@ export async function startTranscription(
   })
 
   if (!res.ok) {
-    const err = await res.json()
-    throw new Error(err.detail || "Transcription start failed")
+    let errorMessage = "Transcription start failed";
+    try {
+      const err = await res.json()
+      errorMessage = err.detail || errorMessage
+    } catch (e) {
+      // If parsing fails, use the status text
+      errorMessage = res.statusText || errorMessage
+    }
+    throw new Error(errorMessage)
   }
   return res.json()
 }

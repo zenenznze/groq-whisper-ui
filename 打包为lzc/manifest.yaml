@@ -1,0 +1,27 @@
+lzc-sdk-version: 0.1
+package: zen.xyz.lzc.stt-ui
+version: 0.1.0
+name: stt-ui
+description: A powerful and easy-to-use Web application for batch video/audio transcription using Groq API and Whisper models.
+license: https://choosealicense.com/licenses/mit
+homepage: https://github.com/zenenznze/groq-whisper-ui
+application:
+  subdomain: stt-ui
+  routes:
+  - /=file:///lzcapp/pkg/content/web
+  - /api/=http://backend.zen.xyz.lzc.stt-ui.lzcapp:8000
+  multi_instance: true
+locales:
+  zh:
+    name: "STT UI"
+    description: "一个功能强大且易于使用的 Web 应用程序，用于批量视频/音频转录。"
+  en:
+    name: "STT UI"
+    description: "A powerful and easy-to-use Web application for batch video/audio transcription."
+services:
+  backend:
+    image: registry.lazycat.cloud/u66390568/library/python:08fe795145ee0c86
+    command: sh /app/run.sh
+    binds:
+    - /lzcapp/pkg/content/backend:/app
+    - /lzcapp/var/data:/app/uploads

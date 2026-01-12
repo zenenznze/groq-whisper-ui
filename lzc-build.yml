@@ -1,0 +1,17 @@
+manifest: ./manifest.yaml
+pkgout: ./
+icon: ./icon.png
+buildscript: sh build.sh
+contentdir: ./dist
+devshell:
+  routes:
+    - /=http://127.0.0.1:3000
+    - /api/=http://127.0.0.1:8000
+  dependencies:
+    - nodejs
+    - npm
+    - python3
+    - py3-pip
+  setupscript: |
+    export npm_config_registry=https://registry.npmmirror.com
+    export PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
